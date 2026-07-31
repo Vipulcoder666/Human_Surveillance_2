@@ -25,23 +25,23 @@ if not os.path.exists(MODEL_PATH):
 import onnxruntime as ort
 
 # ── Configuration ─────────────────────────────────────────────────────────────
-CAMERA_URL       = "rtsp://admin:cctv%40321@192.168.1.72:554/cam/realmonitor?channel=5&subtype=1"
+CAMERA_URL       = "rtsp://admin:cctv%40321@192.168.1.216:554/cam/realmonitor?channel=1&subtype=1"
 CONF_THRESH_PERSON = 0.25
 CONF_THRESH_CLASS  = {
-    63: 0.05,  # Laptop (extremely low to catch difficult angles and foreground laptops)
-    67: 0.05,  # Phone (extremely low because cell phones are tiny)
-    24: 0.15,  # Backpack
-    26: 0.15,  # Handbag
-    28: 0.15,  # Suitcase
-    73: 0.15,  # Book
+    63: 0.38,  # Laptop (raised to 38% to avoid cardboard box/chair false positives)
+    67: 0.22,  # Phone (raised to 22% to avoid bottle false positives)
+    24: 0.25,  # Backpack
+    26: 0.25,  # Handbag
+    28: 0.25,  # Suitcase
+    73: 0.25,  # Book
 }
-INTERACT_PX      = 150        # px: person must be this close to object
-INTERACT_MIN_SEC = 12.0       # seconds near object before interaction is CONFIRMED
-PERSON_LEAVE_PX  = 120        # px: person must move this far for alert to fire
-COUNTDOWN_SEC    = 20.0       # seconds after disappear before alert (if person left)
-MISS_GRACE_FRAMES = 9         # consecutive absent frames before countdown starts (~3s at 3fps)
-OBJ_MAX_GONE     = 150        # inference frames (~50s at 3fps) before slot retires
-PER_MAX_GONE     = 60         # inference frames (~20s) before person slot retires
+INTERACT_PX      = 150        # px: object center must be within 150px of person's bounding box edge
+COUNTDOWN_SEC    = 10.0       # seconds object must be missing before alert fires
+PERSON_LEAVE_PX  = 220        # px: alert fires if suspect moves 220px away from their initial position (prevents chair spinning false alarms)
+HEADLESS         = True       # Run without GUI display
+MISS_GRACE_FRAMES = 9         # frames object must be absent before countdown starts (~3s at 3fps for smooth transit)
+OBJ_MAX_GONE     = 150        # inference frames before slot retires
+PER_MAX_GONE     = 60         # inference frames before person slot retires
 EVIDENCE_DIR     = "evidence"
 os.makedirs(EVIDENCE_DIR, exist_ok=True)
 
@@ -131,110 +131,152 @@ class CentroidTracker:
         return {i: self.box[i] for i in self.pos if self.gone[i] == 0}
 
 
-# ── State Manager (Steps 4-9: full state machine) ────────────────────────────
+# ── State Manager ─────────────────────────────────────────────────────────────
 class StateManager:
     def __init__(self):
         self.st       = {}   # key → state string
-        self.pid      = {}   # key → associated person id
-        self.istart   = {}   # key → when ST_NEAR phase started
-        self.ipos     = {}   # key → person (cx,cy) during interaction
-        self.cdstart  = {}   # key → countdown start timestamp
-        self.cd_ppos  = {}   # key → person (cx,cy) when countdown started
+        self.pid      = {}   # key → suspect ID (first/closest suspect)
         self.lpos     = {}   # key → last seen object bbox (x1,y1,x2,y2)
+        self.cdstart  = {}   # key → countdown start timestamp
+        self.cd_pbox  = {}   # key → person initial bounding box (x1,y1,x2,y2) when countdown started
+        self.cd_ppos  = {}   # key → list of dicts/tuples: [(pid, (cx, cy)), ...] of all people near the object
+        self.occluded = {}   # key → True if person is currently covering the object
+        self.max_vis  = {}   # class_label → max number of objects seen simultaneously
+        self.ev_frame = {}   # key → frame with suspect highlighted in RED
+        self.vis_frames = {} # key → consecutive frames the object has been stably visible
 
-    # Step 6: update while object IS visible
+    def _dist_to_person_box(self, obj_cx, obj_cy, pb):
+        """Find the shortest distance from object center to person's bounding box edge.
+        If object center is inside the person's box, distance is 0."""
+        x1, y1, x2, y2 = pb
+        dx = max(x1 - obj_cx, 0, obj_cx - x2)
+        dy = max(y1 - obj_cy, 0, obj_cy - y2)
+        return float(np.sqrt(dx**2 + dy**2))
+
+    def _is_person_covering(self, last_box, people):
+        """Check if any person's box directly covers the object's center (occlusion)."""
+        if not last_box or not people:
+            return False
+        obj_cx = (last_box[0] + last_box[2]) / 2
+        obj_cy = (last_box[1] + last_box[3]) / 2
+        for pb in people.values():
+            if pb[0] < obj_cx < pb[2] and pb[1] < obj_cy < pb[3]:
+                return True
+        return False
+
+    # Object IS visible → track position, cancel any active countdown
     def process_visible(self, lbl, oid, bbox, people, now):
-        key  = (lbl, oid)
-        prev = self.st.get(key, ST_NORMAL)
+        key = (lbl, oid)
         self.lpos[key] = bbox
-        cx = (bbox[0]+bbox[2])//2; cy = (bbox[1]+bbox[3])//2
+        self.occluded[key] = False
+        self.vis_frames[key] = self.vis_frames.get(key, 0) + 1
 
-        # Step 8: object reappeared → cancel any countdown
-        if prev == ST_MISS:
+        # Object reappeared → cancel any countdown
+        if self.st.get(key) == ST_MISS:
             self.st[key] = ST_NORMAL
-            for d in (self.cdstart, self.cd_ppos, self.pid, self.istart, self.ipos):
-                d.pop(key, None)
-            return ST_NORMAL
+            self.cdstart.pop(key, None)
+            self.pid.pop(key, None)
+            self.cd_pbox.pop(key, None)
+            self.cd_ppos.pop(key, None)
+            self.ev_frame.pop(key, None)
 
-        # Step 4: find closest person
-        best_pid, best_d, best_p = None, float("inf"), None
-        for pid, pb in people.items():
-            px = (pb[0]+pb[2])//2; py = (pb[1]+pb[3])//2
-            d  = float(np.linalg.norm([cx-px, cy-py]))
-            if d < best_d:
-                best_d = d; best_pid = pid; best_p = (px, py)
+        return ST_NORMAL
 
-        # Step 5: interaction detection
-        if best_pid is not None and best_d <= INTERACT_PX:
-            if prev == ST_NORMAL:
-                self.st[key]     = ST_NEAR
-                self.pid[key]    = best_pid
-                self.istart[key] = now
-                self.ipos[key]   = best_p
-            elif prev == ST_NEAR:
-                self.ipos[key] = best_p
-                self.pid[key]  = best_pid
-                # Confirm interaction only after sustained proximity
-                if now - self.istart.get(key, now) >= INTERACT_MIN_SEC:
-                    self.st[key] = ST_WATCH
-            elif prev == ST_WATCH:
-                self.ipos[key] = best_p
-                self.pid[key]  = best_pid
-        else:
-            # Person moved away
-            if prev in (ST_NEAR, ST_WATCH):
-                self.st[key] = ST_NORMAL
-                for d in (self.pid, self.istart, self.ipos): d.pop(key, None)
-
-        return self.st.get(key, ST_NORMAL)
-
-    # Step 7: update while object is NOT visible
-    def process_missing(self, lbl, oid, people, now):
+    # Object NOT visible → decide if it's occlusion or real disappearance
+    def process_missing(self, lbl, oid, people, now, current_frame=None):
         """Returns (theft_triggered: bool, payload: dict or None)"""
         key  = (lbl, oid)
         prev = self.st.get(key, ST_NORMAL)
+        last_box = self.lpos.get(key)
 
-        # Step 7: confirmed interaction + object disappeared → start countdown
-        if prev == ST_WATCH:
-            self.st[key]    = ST_MISS
-            self.cdstart[key] = now
-            pid = self.pid.get(key)
-            if pid and pid in people:
-                pb = people[pid]
-                self.cd_ppos[key] = ((pb[0]+pb[2])//2, (pb[1]+pb[3])//2)
+        if prev == ST_NORMAL:
+            # We ONLY process as missing if it was a stable object (seen for at least 8 frames ~2.6 seconds)
+            if self.vis_frames.get(key, 0) < 8:
+                self.clear(lbl, oid)
+                return False, None
+
+            # We ONLY start the warning countdown if a person was near the object when it disappeared.
+            suspects = []
+            best_pid = None; best_d = float("inf"); best_pb = None
+            if last_box and people:
+                cx = (last_box[0]+last_box[2])//2; cy = (last_box[1]+last_box[3])//2
+                for pid, pb in people.items():
+                    d = self._dist_to_person_box(cx, cy, pb)
+                    px = (pb[0]+pb[2])//2; py = (pb[1]+pb[3])//2
+                    
+                    
+                    # Track ALL people within interaction radius (150px)
+                    if d <= INTERACT_PX:
+                        suspects.append((pid, (px, py)))
+                        if d < best_d:
+                            best_d = d
+                            best_pid = pid
+                            best_pb = pb
+            
+            # Check if closest person was within the interaction radius
+            if best_pid is not None and best_d <= INTERACT_PX:
+                # Real interaction detected → start 10s countdown immediately
+                self.st[key]       = ST_MISS
+                self.cdstart[key]  = now
+                self.pid[key]      = best_pid
+                self.cd_pbox[key]  = best_pb
+                self.cd_ppos[key]  = suspects
+                self.occluded[key] = False
+
+                # Highlight the closest suspect in RED on a copy of the frame
+                if current_frame is not None:
+                    ev_frm = current_frame.copy()
+                    pb = people[best_pid]
+                    cv2.rectangle(ev_frm, (pb[0], pb[1]), (pb[2], pb[3]), (0, 0, 255), 3, cv2.LINE_AA)
+                    cv2.putText(ev_frm, f"SUSPECT P{best_pid}", (pb[0], max(pb[1]-10, 20)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2, cv2.LINE_AA)
+                    self.ev_frame[key] = ev_frm
             else:
-                self.cd_ppos[key] = None
+                # No one was near it → assume it is a camera/YOLO flicker glitch → ignore!
+                return False, None
 
         elif prev == ST_MISS:
+            # Check if any of the initial suspects has walked away / left the room
+            suspects = self.cd_ppos.get(key, [])
+            suspect_left = False
+
+            for pid, (ini_x, ini_y) in suspects:
+                if pid not in people:
+                    # Suspect left the camera view
+                    suspect_left = True
+                    break
+                else:
+                    # Suspect moved away from their initial position
+                    pb = people[pid]
+                    cur_x = (pb[0]+pb[2])//2
+                    cur_y = (pb[1]+pb[3])//2
+                    dist = float(np.linalg.norm([ini_x-cur_x, ini_y-cur_y]))
+                    if dist > PERSON_LEAVE_PX:
+                        suspect_left = True
+                        break
+
+            # Also check if a person is directly blocking/covering the object's spot (occlusion)
+            occluded = self._is_person_covering(last_box, people)
+
             elapsed = now - self.cdstart.get(key, now)
             if elapsed >= COUNTDOWN_SEC:
+                if not suspect_left or occluded:
+                    # Nobody walked away OR someone is directly blocking the view → pause alert
+                    self.occluded[key] = True
+                    return False, None
+                
+                # Suspect has walked away and spot is clear → ALERT!
                 pid = self.pid.get(key)
-                # Step 13 false-alarm check: did person physically move?
-                person_moved = True   # if invisible → assume they left
-                ini_p = self.cd_ppos.get(key)
-                if ini_p:
-                    for _pid, pb in people.items():
-                        cur_p = ((pb[0]+pb[2])//2, (pb[1]+pb[3])//2)
-                        if float(np.linalg.norm(np.subtract(cur_p, ini_p))) <= PERSON_LEAVE_PX:
-                            person_moved = False
-                            break
-
-                if person_moved:
-                    # Step 9: THEFT confirmed
-                    self.st[key] = ST_THEFT
-                    return True, dict(
-                        suspect_id = pid or "?",
-                        category   = lbl,
-                        oid        = oid,
-                        last_pos   = self.lpos.get(key),
-                        timestamp  = datetime.now().strftime("%H:%M:%S"),
-                        date       = datetime.now().strftime("%Y-%m-%d"),
-                    )
-                else:
-                    # Person never moved → suppress false alarm
-                    self.st[key] = ST_NORMAL
-                    for d in (self.cdstart, self.cd_ppos, self.pid): d.pop(key, None)
-                    return False, {"suppressed": True}
+                self.st[key] = ST_THEFT
+                return True, dict(
+                    suspect_id = pid or "?",
+                    category   = lbl,
+                    oid        = oid,
+                    last_pos   = last_box,
+                    timestamp  = datetime.now().strftime("%H:%M:%S"),
+                    date       = datetime.now().strftime("%Y-%m-%d"),
+                    ev_frame   = self.ev_frame.pop(key, None)
+                )
 
         return False, None
 
@@ -247,8 +289,10 @@ class StateManager:
     def clear(self, lbl, oid):
         key = (lbl, oid)
         self.st[key] = ST_NORMAL
-        for d in (self.cdstart, self.cd_ppos, self.pid, self.istart, self.ipos):
+        for d in (self.cdstart, self.pid, self.lpos, self.occluded, self.cd_pbox, self.cd_ppos, self.vis_frames):
             d.pop(key, None)
+
+
 
 
 # ── Shared State ──────────────────────────────────────────────────────────────
@@ -271,33 +315,35 @@ _R = dict(
     history  = [],    # event log (last 15)
     status   = ST_NORMAL,
     suppressed = 0,   # count of suppressed false alarms
+    frame_w  = 9999,  # camera frame width (for edge detection)
+    frame_h  = 9999,  # camera frame height (for edge detection)
 )
 
 
 # ── Camera Thread ─────────────────────────────────────────────────────────────
 def _cam_thread():
-    global _frame, _fid, _cam_fps
+    global _frame, _fid, _cam_fps, _cap
     os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
         "rtsp_transport;tcp|stimeout;5000000|timeout;5000000")
-    cap = None; fails = 0
+    _cap = None; fails = 0
 
     def _open():
-        nonlocal cap
-        if cap: cap.release()
+        global _cap
+        if _cap: _cap.release()
         print("[Camera] Connecting …")
-        cap = cv2.VideoCapture(CAMERA_URL, cv2.CAP_FFMPEG)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        _cap = cv2.VideoCapture(CAMERA_URL, cv2.CAP_FFMPEG)
+        _cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
     _open()
     t0 = time.time(); fc = 0
     while True:
-        ok = cap.grab() if (cap and cap.isOpened()) else False
+        ok = _cap.grab() if (_cap and _cap.isOpened()) else False
         if not ok:
             fails += 1
             if fails > 80: _open(); fails = 0
             time.sleep(0.01); continue
         fails = 0
-        ok, frm = cap.retrieve()
+        ok, frm = _cap.retrieve()
         if not ok or frm is None: continue
         oh, ow = frm.shape[:2]
         if ow > 800: frm = cv2.resize(frm, (800, int(oh * 800 / ow)))
@@ -320,7 +366,10 @@ def _lb(img, sz=640):
 # ── Evidence Saving (Step 10) ─────────────────────────────────────────────────
 _rec_lock = threading.Lock(); _recorder = None; _rec_stop = 0.; _rec_on = False
 
-def _save_shot(frm, alert):
+def _save_shot(alert, fallback_frm):
+    frm = alert.get("ev_frame")
+    if frm is None:
+        frm = fallback_frm
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     p  = os.path.join(EVIDENCE_DIR, f"theft_{ts}_P{alert['suspect_id']}.jpg")
     cv2.imwrite(p, frm); print(f"[Evidence] Screenshot → {p}")
@@ -368,6 +417,7 @@ def _inf_thread():
     while True:
         if _reset_flag.is_set():
             alerted.clear(); _reset_flag.clear()
+            smgr.max_vis.clear()
 
         now = time.time()
         if now - last_t < MIN_INT: time.sleep(0.005); continue
@@ -434,23 +484,7 @@ def _inf_thread():
             bxs = _parse(cid, CONF_THRESH_CLASS.get(cid, 0.20))
             if bxs: cat_raw.setdefault(lbl, []).extend(bxs)
             
-        # Filter out objects being carried/worn (only for bags)
-        for lbl in list(cat_raw.keys()):
-            valid_bxs = []
-            for b in cat_raw[lbl]:
-                is_carried = False
-                if lbl in ["Backpack", "Handbag", "Suitcase"]:
-                    obj_area = (b[2]-b[0]) * (b[3]-b[1])
-                    for pb in active_p.values():
-                        ix = max(0, min(b[2], pb[2]) - max(b[0], pb[0]))
-                        iy = max(0, min(b[3], pb[3]) - max(b[1], pb[1]))
-                        if ix > 0 and iy > 0:
-                            if (ix * iy) / max(obj_area, 1) > 0.40:
-                                is_carried = True
-                                break
-                if not is_carried:
-                    valid_bxs.append(b)
-            cat_raw[lbl] = valid_bxs
+
 
         for lbl, trk in o_trks.items():
             trk.update(cat_raw.get(lbl, []))
@@ -462,6 +496,8 @@ def _inf_thread():
         new_hist   = list(_R["history"])
         worst      = ST_NORMAL
         rank       = {ST_NORMAL:0, ST_NEAR:1, ST_WATCH:2, ST_MISS:3, ST_THEFT:4}
+
+
 
         for lbl, trk in o_trks.items():
             vis = trk.visible()
@@ -476,14 +512,14 @@ def _inf_thread():
                     # from triggering a countdown for a laptop that's still there.
                     frames_gone = trk.gone.get(oid, 0)
                     if frames_gone >= MISS_GRACE_FRAMES:
-                        triggered, payload = smgr.process_missing(lbl, oid, active_p, now_t)
+                        triggered, payload = smgr.process_missing(lbl, oid, active_p, now_t, frm)
                         if triggered and key not in alerted:
                             alerted.add(key)
                             new_alerts.append(payload)
                             new_hist.append(payload)
                             # Step 10: save evidence
                             threading.Thread(target=_save_shot,
-                                             args=(frm.copy(), payload), daemon=True).start()
+                                             args=(payload, frm.copy()), daemon=True).start()
                             threading.Thread(target=_start_rec,
                                              args=(frm.copy(),), daemon=True).start()
                         elif payload and payload.get("suppressed"):
@@ -509,6 +545,8 @@ def _inf_thread():
             _R["history"]    = new_hist[-15:]
             _R["status"]     = worst
             _R["suppressed"] = sup_cnt
+            _R["frame_w"]    = oh  # store frame dims for edge detection
+            _R["frame_h"]    = ow
         _pid_inf = cur; last_fr = cur
 
         fc += 1; now2 = time.time()
@@ -537,7 +575,7 @@ if __name__ == "__main__":
     threading.Thread(target=_cam_thread,  daemon=True).start()
     threading.Thread(target=_inf_thread,  daemon=True).start()
     print("Controls:  Q = Quit    R = Reset Alerts")
-    print(f"Theft requires: {INTERACT_MIN_SEC}s interaction + {COUNTDOWN_SEC}s missing + person moved {PERSON_LEAVE_PX}px")
+    print(f"Settings: {COUNTDOWN_SEC}s countdown | Grace frames: {MISS_GRACE_FRAMES}")
 
     TOP_H = 36; BOT_H = 55
     lr_fid = -1; lr_pid = -1; lr_t = time.time()
@@ -585,6 +623,8 @@ if __name__ == "__main__":
                     tw = len(tag)*9 + 8
                     cv2.rectangle(disp, (x1, max(y1-22,0)), (x1+tw, y1), (0,0,0), -1)
                     _put(disp, tag, (x1+4, max(y1-6,13)), 0.45, col, 1)
+                else:
+                    _put(disp, lbl, (x1, max(y1-5,10)), 0.45, col, 1)
 
                 # Association line: person → object
                 if pid_ and pid_ in data["people"]:

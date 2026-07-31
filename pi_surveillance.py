@@ -1,4 +1,4 @@
-import os
+import os, json
 # Force FFMPEG to use TCP transport and set connection timeouts globally on startup
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000|timeout;5000000"
 
@@ -13,265 +13,141 @@ import onnxruntime as ort
 # ============================================================
 # MODEL_PATH       = "best.onnx"  
 MODEL_PATH = "yolo11s.onnx"    # Custom trained YOLO11n model
-# Direct RTSP Stream:
-CAMERA_URL       = "rtsp://admin:cctv%40321@192.168.1.72:554/cam/realmonitor?channel=6&subtype=1"
-# Raspberry Pi HTTP Streamer:
-# CAMERA_URL     = "http://<RASPBERRY_PI_IP>:8000/stream"
-CONF_THRESH      = 0.13             
-NMS_THRESH       = 0.40             
+# ↓ Camera URL loaded from camera_config.json — just edit that file and restart!
+_cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "camera_config.json")
+with open(_cfg_path) as _f:
+    CAMERA_URL = json.load(_f)["camera_url"]
+print(f"[Config] Using camera: {CAMERA_URL}")
+CONF_THRESH_PERSON = 0.40
+PER_MAX_GONE     = 9
+MAX_DIST         = 300
 INPUT_SIZE       = 640
-USE_DOUBLE_CROP  = True             
-MAX_GONE         = 50               
-MAX_DIST         = 250              
-STABLE_SECS      = 4.0              
+HEADLESS         = True    # Set to True to run on Raspberry Pi without a monitor
 
 # ============================================================
 # Centroid Tracker
 # ============================================================
 class CentroidTracker:
-    def __init__(self):
-        self.next_id   = 1
-        self.objects   = {}   # id -> (cx,cy)
-        self.bboxes    = {}   # id -> [x1,y1,x2,y2]
-        self.gone      = {}   
-        self.last_seen = {}   
+    def __init__(self, max_gone=60, max_dist=300):
+        self.nxt = 1
+        self.pos  = {}   # id → (cx,cy)
+        self.box  = {}   # id → (x1,y1,x2,y2)
+        self.gone = {}   # id → frames absent
+        self.mg   = max_gone
+        self.md   = max_dist
 
-    def compute_iou(self, box1, box2):
-        x1_1, y1_1, x2_1, y2_1 = box1
-        x1_2, y1_2, x2_2, y2_2 = box2
-        
-        x1_i = max(x1_1, x1_2)
-        y1_i = max(y1_1, y1_2)
-        x2_i = min(x2_1, x2_2)
-        y2_i = min(y2_1, y2_2)
-        
-        if x1_i >= x2_i or y1_i >= y2_i:
-            return 0.0
-            
-        intersection_area = (x2_i - x1_i) * (y2_i - y1_i)
-        area1 = (x2_1 - x1_1) * (y2_1 - y1_1)
-        area2 = (x2_2 - x1_2) * (y2_2 - y1_2)
-        union_area = area1 + area2 - intersection_area
-        
-        return intersection_area / max(union_area, 1e-6)
+    def _add(self, b):
+        cx = (b[0]+b[2])//2; cy = (b[1]+b[3])//2
+        i  = self.nxt; self.nxt += 1
+        self.pos[i]  = (cx, cy)
+        self.box[i]  = tuple(b)
+        self.gone[i] = 0
+
+    def _rm(self, i):
+        self.pos.pop(i, None)
+        self.box.pop(i, None)
+        self.gone.pop(i, None)
+
+    def _iou(self, a, b):
+        ix = max(0, min(a[2],b[2]) - max(a[0],b[0]))
+        iy = max(0, min(a[3],b[3]) - max(a[1],b[1]))
+        u  = (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - ix*iy
+        return ix*iy / max(u, 1e-6)
 
     def update(self, bboxes):
-        centroids = [((b[0]+b[2])//2, (b[1]+b[3])//2) for b in bboxes]
-
+        for i in list(self.pos):
+            self.gone[i] += 1
+            if self.gone[i] > self.mg:
+                self._rm(i)
         if not bboxes:
-            for oid in list(self.gone):
-                self.gone[oid] += 1
-                if self.gone[oid] > MAX_GONE:
-                    self._del(oid)
             return
-
-        if not self.objects:
-            for i, b in enumerate(bboxes):
-                self._reg(b, centroids[i])
+        dets = [((b[0]+b[2])//2, (b[1]+b[3])//2) for b in bboxes]
+        ids  = list(self.pos.keys())
+        if not ids:
+            for b in bboxes: self._add(b)
             return
+        D = np.array([[np.linalg.norm(np.subtract(self.pos[i], d)) for d in dets] for i in ids])
+        ur, uc = set(), set()
+        for r in D.min(1).argsort():
+            c = int(D[r].argmin())
+            if r in ur or c in uc or D[r,c] > self.md: continue
+            i = ids[r]
+            self.pos[i]  = dets[c]
+            self.box[i]  = tuple(bboxes[c])
+            self.gone[i] = 0
+            ur.add(r); uc.add(c)
+        for c, b in enumerate(bboxes):
+            if c not in uc:
+                if not any(self._iou(self.box[i], b) > 0.45
+                           for i in self.pos if self.gone[i] == 0):
+                    self._add(b)
 
-        ids   = list(self.objects)
-        num_objects = len(ids)
-        num_detections = len(bboxes)
+    def visible(self):
+        return {i: self.box[i] for i in self.pos if self.gone[i] == 0}
 
-        # 1. First Pass: Match existing active objects using IoU (high overlap)
-        iou_matrix = np.zeros((num_objects, num_detections), dtype="float32")
-        for i, oid in enumerate(ids):
-            old_box = self.bboxes[oid]
-            for j, new_box in enumerate(bboxes):
-                iou_matrix[i, j] = self.compute_iou(old_box, new_box)
-
-        used_objs = set()
-        used_dets = set()
-        
-        matches = []
-        for i in range(num_objects):
-            for j in range(num_detections):
-                if iou_matrix[i, j] >= 0.25:  # IoU matching threshold
-                    matches.append((iou_matrix[i, j], i, j))
-        matches.sort(key=lambda x: x[0], reverse=True)
-
-        for iou, i, j in matches:
-            if i in used_objs or j in used_dets:
-                continue
-            oid = ids[i]
-            self.objects[oid]   = centroids[j]
-            self.bboxes[oid]    = bboxes[j]
-            self.gone[oid]      = 0
-            self.last_seen[oid] = time.time()
-            used_objs.add(i)
-            used_dets.add(j)
-
-        # 2. Second Pass: Fallback to centroid distance for remaining unmatched objects
-        unmatched_objs = [i for i in range(num_objects) if i not in used_objs]
-        unmatched_dets = [j for j in range(num_detections) if j not in used_dets]
-
-        if unmatched_objs and unmatched_dets:
-            cents_objs = [self.objects[ids[i]] for i in unmatched_objs]
-            cents_dets = [centroids[j] for j in unmatched_dets]
-            D = np.array([[np.hypot(oc[0]-nc[0], oc[1]-nc[1])
-                           for nc in cents_dets] for oc in cents_objs], dtype="float32")
-
-            rows = D.min(axis=1).argsort()
-            cols = D.argmin(axis=1)[rows]
-            
-            for r, c in zip(rows, cols):
-                i = unmatched_objs[r]
-                j = unmatched_dets[c]
-                if i in used_objs or j in used_dets or D[r, c] > MAX_DIST:
-                    continue
-                oid = ids[i]
-                self.objects[oid]   = centroids[j]
-                self.bboxes[oid]    = bboxes[j]
-                self.gone[oid]      = 0
-                self.last_seen[oid] = time.time()
-                used_objs.add(i)
-                used_dets.add(j)
-
-        # 3. Mark unmatched objects as missing/gone
-        for i in range(num_objects):
-            if i not in used_objs:
-                oid = ids[i]
-                self.gone[oid] += 1
-                if self.gone[oid] > MAX_GONE:
-                    self._del(oid)
-
-        # 4. Register new detections (with duplicate suppression)
-        for j in range(num_detections):
-            if j not in used_dets:
-                # Suppress double boxes: if new box overlaps heavily with an already-active tracked person
-                is_duplicate = False
-                for oid in self.objects:
-                    if self.gone[oid] == 0:  # Active object in current frame
-                        if self.compute_iou(self.bboxes[oid], bboxes[j]) > 0.40:
-                            is_duplicate = True
-                            break
-                if not is_duplicate:
-                    self._reg(bboxes[j], centroids[j])
-
-        # 5. Clean up duplicate active trackers (if two active IDs overlap by IoU > 0.45)
-        active_ids = [oid for oid in self.objects if self.gone[oid] == 0]
-        to_delete = set()
-        for i, oid1 in enumerate(active_ids):
-            for oid2 in active_ids[i+1:]:
-                if oid1 in to_delete or oid2 in to_delete:
-                    continue
-                if self.compute_iou(self.bboxes[oid1], self.bboxes[oid2]) > 0.40:
-                    # Mark the newer tracker (larger ID) for deletion
-                    newer_id = max(oid1, oid2)
-                    to_delete.add(newer_id)
-                    
-        for oid in to_delete:
-            self._del(oid)
-
-    def _reg(self, bbox, centroid):
-        self.objects[self.next_id]   = centroid
-        self.bboxes[self.next_id]    = bbox
-        self.gone[self.next_id]      = 0
-        self.last_seen[self.next_id] = time.time()
-        self.next_id += 1
-
-    def _del(self, oid):
-        for d in (self.objects, self.bboxes, self.gone, self.last_seen):
-            d.pop(oid, None)
-
-    def visible_boxes(self):
-        return {k: v for k, v in self.bboxes.items() if self.gone.get(k, 1) == 0}
-
-    def stable_count(self):
-        return len(self.visible_boxes())
 
 # ============================================================
-# ONNX helpers
+# ONNX helpers & Human Detection
 # ============================================================
-def letterbox(img, size=INPUT_SIZE):
-    h, w    = img.shape[:2]
-    scale   = size / max(h, w)
-    nh, nw  = int(h * scale), int(w * scale)
-    canvas  = np.full((size, size, 3), 114, dtype=np.uint8)
-    pl = (size - nw) // 2
-    pt = (size - nh) // 2
-    canvas[pt:pt+nh, pl:pl+nw] = cv2.resize(img, (nw, nh))
-    return canvas, scale, pl, pt
+def _lb(img, sz=640):
+    h, w = img.shape[:2]; s = min(sz/h, sz/w)
+    nh, nw = int(h*s), int(w*s)
+    c = np.full((sz, sz, 3), 114, np.uint8)
+    pl, pt = (sz-nw)//2, (sz-nh)//2
+    c[pt:pt+nh, pl:pl+nw] = cv2.resize(img, (nw, nh))
+    return c, s, pl, pt
 
-def _detect_single(sess, input_name, frame):
-    """Run YOLO on one frame, return (boxes, scores) before NMS."""
-    lb, scale, pl, pt = letterbox(frame)
-    blob = lb[:, :, ::-1].astype(np.float32) / 255.0
+def detect_people(sess, input_name, frame):
+    oh, ow = frame.shape[:2]
+    canvas, sc, pl, pt = _lb(frame)
+    blob = canvas[:, :, ::-1].astype(np.float32) / 255.
     blob = blob.transpose(2, 0, 1)[np.newaxis]
-    out  = sess.run(None, {input_name: blob})[0][0]  # (84,8400)
+    raw  = sess.run(None, {input_name: blob})[0][0]   # shape (84, 8400)
 
-    scores = out[4]
-    mask   = scores >= CONF_THRESH
-    if not mask.any():
-        return [], []
-
-    cx, cy, bw, bh = out[0][mask], out[1][mask], out[2][mask], out[3][mask]
-    s  = scores[mask]
-    oh, ow = frame.shape[:2]
-
-    x1_list = np.clip(((cx - bw/2) - pl) / scale, 0, ow).astype(int).tolist()
-    y1_list = np.clip(((cy - bh/2) - pt) / scale, 0, oh).astype(int).tolist()
-    x2_list = np.clip(((cx + bw/2) - pl) / scale, 0, ow).astype(int).tolist()
-    y2_list = np.clip(((cy + bh/2) - pt) / scale, 0, oh).astype(int).tolist()
-    s_list  = s.tolist()
-
-    filtered_boxes = []
-    filtered_scores = []
-    for x1_val, y1_val, x2_val, y2_val, sc in zip(x1_list, y1_list, x2_list, y2_list, s_list):
-        h_box = y2_val - y1_val
-        w_box = x2_val - x1_val
-
-        # 1. Aspect Ratio check: Discard extremely thin vertical shapes (empty high-back chairs)
-        #    Real humans (even sitting) have aspect ratio >= 0.28
-        #    Empty chairs are very narrow: ratio ~0.17
-        if h_box > 0 and (w_box / h_box) < 0.22:
-            continue
-
-        # 2. Minimum height sanity check — ignore tiny noise boxes
-        if h_box < 40:
-            continue
-
-        filtered_boxes.append((x1_val, y1_val, x2_val, y2_val))
-        filtered_scores.append(sc)
-
-    return filtered_boxes, filtered_scores
-
-
-def detect(sess, input_name, frame):
-    """
-    Multi-crop detection:
-    Pass 1 — full frame (catches everyone at normal scale)
-    Pass 2 — (Optional) zoomed into the main seating area (right 75% of frame)
-              People appear ~1.5x larger → catches occluded/rear-facing people
-    Final  — global NMS to remove duplicates across passes
-    """
-    oh, ow = frame.shape[:2]
-    all_boxes, all_scores = [], []
-
-    # Pass 1: full frame
-    b1, s1 = _detect_single(sess, input_name, frame)
-    all_boxes.extend(b1)
-    all_scores.extend(s1)
-
-    if USE_DOUBLE_CROP:
-        # Pass 2: zoom into right 3/4 of frame (where most people sit)
-        cx0 = ow // 4          # start at 25% from left
-        crop2 = frame[0:oh, cx0:ow]
-        b2, s2 = _detect_single(sess, input_name, crop2)
-        for (x1, y1, x2, y2), sc in zip(b2, s2):
-            all_boxes.append((x1 + cx0, y1, x2 + cx0, y2))
-            all_scores.append(sc)
-
-    if not all_boxes:
-        return []
-
-    # Global NMS across all passes
-    boxes_f = [[float(x) for x in b] for b in all_boxes]
-    idxs = cv2.dnn.NMSBoxes(boxes_f, all_scores, CONF_THRESH, NMS_THRESH)
-    if not len(idxs):
-        return []
-    return [list(all_boxes[i]) for i in idxs.flatten()]
+    person_scores = raw[4] # class 0 (person)
+    mask   = person_scores >= CONF_THRESH_PERSON
+    if not mask.any(): return []
+    
+    # Argmax check to filter out boxes where another class has higher confidence
+    # (e.g. backpack, handbag, chair, laptop)
+    valid_indices = []
+    for idx in np.where(mask)[0]:
+        class_scores = raw[4:84, idx]
+        if np.argmax(class_scores) == 0:  # 0 is the index for Person in class_scores
+            valid_indices.append(idx)
+            
+    if not valid_indices: return []
+    
+    cx = raw[0][valid_indices]
+    cy = raw[1][valid_indices]
+    bw = raw[2][valid_indices]
+    bh = raw[3][valid_indices]
+    conf_vals = person_scores[valid_indices].tolist()
+    
+    pre = []
+    pre_scores = []
+    for (a, b, c_, d), s in zip(zip(
+        np.clip(((cx-bw/2)-pl)/sc, 0, ow).astype(int),
+        np.clip(((cy-bh/2)-pt)/sc, 0, oh).astype(int),
+        np.clip(((cx+bw/2)-pl)/sc, 0, ow).astype(int),
+        np.clip(((cy+bh/2)-pt)/sc, 0, oh).astype(int)), conf_vals):
+        if (d-b) > 0 and (c_-a)/(d-b) < 0.25: continue
+        
+        # Wall Hook Exclusion Zone (only applies to camera 192.168.1.216 view)
+        if "192.168.1.216" in CAMERA_URL:
+            box_cx = (a + c_) / 2
+            box_cy = (b + d) / 2
+            if 535 <= box_cx <= 585 and 90 <= box_cy <= 180:
+                continue
+            
+        pre.append([a, b, c_, d])
+        pre_scores.append(float(s))
+    if not pre: return []
+    xywh = [[b[0], b[1], b[2]-b[0], b[3]-b[1]] for b in pre]
+    idxs = cv2.dnn.NMSBoxes(xywh, pre_scores, CONF_THRESH_PERSON, 0.20)
+    if len(idxs) == 0: return []
+    idxs = idxs.flatten() if hasattr(idxs, 'flatten') else [i[0] for i in idxs]
+    return [pre[i] for i in idxs]
 
 # ============================================================
 # Shared state — written by threads, read by display
@@ -366,7 +242,7 @@ def inference_thread():
     opts.inter_op_num_threads = 1
     sess = ort.InferenceSession(MODEL_PATH, opts, providers=["CPUExecutionProvider"])
     inp_name   = sess.get_inputs()[0].name
-    tracker    = CentroidTracker()
+    tracker    = CentroidTracker(max_gone=PER_MAX_GONE, max_dist=MAX_DIST)
 
     # Sliding window: last 5 AI frames (reduces counting lag from 5s to 1s)
     count_history = deque(maxlen=5)
@@ -398,17 +274,18 @@ def inference_thread():
             continue
 
         last_inference_time = time.time()
-        bboxes = detect(sess, inp_name, frame)
+        bboxes = detect_people(sess, inp_name, frame)
         tracker.update(bboxes)
 
-        raw_count = tracker.stable_count()
+        visible_people = tracker.visible()
+        raw_count = len(visible_people)
         count_history.append(raw_count)
 
         # Mode of recent history = most stable count
         stable = max(set(count_history), key=count_history.count)
 
         with _results_lock:
-            _latest_boxes = tracker.visible_boxes()
+            _latest_boxes = visible_people
             _latest_count = stable
             _processed_frame_id = curr_frame_id
 
@@ -426,6 +303,15 @@ def inference_thread():
 # ============================================================
 # Main — Display: draw only when new frames or AI updates arrive
 # ============================================================
+import signal
+def graceful_shutdown(sig, frame):
+    print("\n[Server] Shutting down gracefully... Releasing camera to prevent lockout!")
+    if '_cap' in globals() and _cap is not None:
+        _cap.release()
+    import sys
+    sys.exit(0)
+signal.signal(signal.SIGINT, graceful_shutdown)
+
 if __name__ == "__main__":
     threading.Thread(target=camera_thread,   daemon=True).start()
     threading.Thread(target=inference_thread, daemon=True).start()
@@ -505,12 +391,11 @@ if __name__ == "__main__":
         cv2.putText(display, f"Persons: {count}",              (20, 175),
                     cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 200), 2)
 
-        cv2.imshow("Human Surveillance", display)
-        
         last_rendered_frame_id = curr_frame_id
         last_rendered_processed_id = curr_processed_id
-
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
+        if not HEADLESS:
+            cv2.imshow("Surveillance", display)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
 
     cv2.destroyAllWindows()

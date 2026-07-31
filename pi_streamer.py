@@ -3,7 +3,7 @@ import os
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000|timeout;5000000"
 
 import cv2
-import time
+import time 
 import threading
 from flask import Flask, Response
 
