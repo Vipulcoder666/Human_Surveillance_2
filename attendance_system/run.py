@@ -17,12 +17,9 @@ import threading
 from face_detect   import FaceDetector
 from face_recognize import FaceRecognizer
 from attendance    import log_attendance
-
 DISPLAY_W, DISPLAY_H = 640, 360
 DETECT_W,  DETECT_H  = 320, 180
-RECOG_INTERVAL        = 1.5   # seconds between recognition passes
-
-
+RECOG_INTERVAL        = 0.2   # seconds between recognition passes (nearly instant)
 # ── Threaded camera reader — always keeps LATEST frame ──────────
 class CameraReader:
     def __init__(self, src):
@@ -38,8 +35,10 @@ class CameraReader:
             try:
                 ret, frame = self.cap.read()
                 if ret:
+                    # Downsize immediately to 640x360 to save CPU and bandwidth
+                    small_frame = cv2.resize(frame, (640, 360))
                     with self.lock:
-                        self.frame = frame
+                        self.frame = small_frame
                 else:
                     time.sleep(0.01)
             except Exception:
@@ -118,7 +117,7 @@ def main():
 
                     if emp_id is not None:
                         now = time.time()
-                        if now - last_logged.get(emp_id, 0) > 300:
+                        if now - last_logged.get(emp_id, 0) > 10:
                             logged = log_attendance(emp_id, camera_location="IP Webcam")
                             if logged:
                                 last_logged[emp_id] = now
@@ -149,6 +148,7 @@ def main():
     threading.Thread(target=worker, daemon=True).start()
 
     frame_idx = 0
+    close_at  = None
 
     while True:
         ret, frame = cam.read()
@@ -164,9 +164,9 @@ def main():
                 latest_proc[0] = frame.copy()
 
         # ── Render display ────────────────────────────────────────
-        display = cv2.resize(frame, (DISPLAY_W, DISPLAY_H))
-        sx_d    = DISPLAY_W / frame.shape[1]
-        sy_d    = DISPLAY_H / frame.shape[0]
+        display = frame
+        sx_d    = 1.0
+        sy_d    = 1.0
 
         with lock:
             boxes_snap = list(det_boxes)
@@ -196,16 +196,22 @@ def main():
             cv2.putText(display, md["text"], (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0,0,0), 3)
             cv2.putText(display, md["text"], (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, md["color"], 2)
 
+        # Auto-close check (keeps display updating smoothly)
+        with lock:
+            quit_now = should_quit[0]
+        if quit_now and close_at is None:
+            close_at = current_time + 2.0
+
+        if close_at is not None:
+            remaining = max(0.0, close_at - current_time)
+            cv2.putText(display, f"Attendance marked! Closing in {remaining:.1f}s...", 
+                        (10, DISPLAY_H - 26), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+            if current_time >= close_at:
+                break
+
         cv2.putText(display, "Attendance System  |  'r'=Reload  'q'=Quit",
                     (10, DISPLAY_H - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (160, 160, 160), 1)
         cv2.imshow("Live Attendance System", display)
-
-        # Auto-close after attendance marked (2s delay so user sees result)
-        with lock:
-            quit_now = should_quit[0]
-        if quit_now:
-            time.sleep(2.0)
-            break
 
         key = cv2.waitKey(1) & 0xFF
         if key == ord('q'):

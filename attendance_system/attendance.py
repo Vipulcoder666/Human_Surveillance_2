@@ -51,7 +51,7 @@ def log_attendance(employee_id, camera_location="IP Webcam"):
                 last_time = datetime.fromisoformat(row[0].split(".")[0])
             except Exception:
                 last_time = datetime.min
-        if datetime.now() - last_time < timedelta(minutes=5):
+        if datetime.now() - last_time < timedelta(seconds=10):
             conn.close()
             return False
 
