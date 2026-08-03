@@ -12,7 +12,7 @@ import onnxruntime as ort
 # CONFIGURATION
 # ============================================================
 MODEL_PATH         = "yolo11s.onnx"
-CAMERA_URL         = "rtsp://admin:cctv%40321@192.168.1.215:554/cam/realmonitor?channel=1&subtype=1"
+CAMERA_URL         = "rtsp://admin:Smarden%4012@192.168.1.120:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif"
 CONF_THRESH_PERSON = 0.40
 PER_MAX_GONE       = 9
 MAX_DIST           = 300
@@ -327,7 +327,12 @@ def generate_stream():
             cv2.rectangle(display, (x1, y1), (x2, y2), (0, 255, 0), 2)
 
         # Statistics box rendering
-        cv2.rectangle(display, (10, 10), (350, 100), (0, 0, 0), -1)
+        # Outlines (for high readability without background blocks)
+        cv2.putText(display, f"Persons: {count}", (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 0), 4)
+        cv2.putText(display, f"Cam FPS: {cam_fps:.1f}", (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3)
+        cv2.putText(display, f"AI FPS: {inf_fps:.1f}", (200, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 3)
+
+        # Foreground
         cv2.putText(display, f"Persons: {count}", (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
         cv2.putText(display, f"Cam FPS: {cam_fps:.1f}", (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
         cv2.putText(display, f"AI FPS: {inf_fps:.1f}", (200, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)

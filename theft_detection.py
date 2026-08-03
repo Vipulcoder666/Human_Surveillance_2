@@ -26,11 +26,12 @@ if not os.path.exists(MODEL_PATH):
 import onnxruntime as ort
 
 # ── Configuration ─────────────────────────────────────────────────────────────
-CAMERA_URL       = "rtsp://admin:cctv%40321@192.168.1.217:554/cam/realmonitor?channel=1&subtype=1"
+CAMERA_URL       = "rtsp://admin:Smarden%4012@192.168.1.120:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif"
 CONF_THRESH_PERSON = 0.25
 CONF_THRESH_CLASS  = {
     63: 0.38,  # Laptop 
-    67: 0.22,  # Phone 
+    67: 0.18,  # Phone (lowered to 18% for better detection)
+    39: 0.20,  # Bottle (added)
     24: 0.25,  # Backpack
     26: 0.25,  # Handbag
     28: 0.25,  # Suitcase
@@ -38,7 +39,7 @@ CONF_THRESH_CLASS  = {
 }
 INTERACT_PX      = 150        
 COUNTDOWN_SEC    = 10.0      
-PERSON_LEAVE_PX  = 220        
+PERSON_LEAVE_PX  = 100        
 HEADLESS         = True       
 MISS_GRACE_FRAMES = 9         
 OBJ_MAX_GONE     = 150       
@@ -50,6 +51,7 @@ os.makedirs(EVIDENCE_DIR, exist_ok=True)
 OBJECT_CLASSES = {
     63: "Laptop",   24: "Backpack",  26: "Handbag",
     67: "Phone",    28: "Suitcase",  73: "Book",
+    39: "Bottle",
 }
 
 # State labels (Step 12: system status)
@@ -99,10 +101,9 @@ class CentroidTracker:
 
     def update(self, bboxes):
         for i in list(self.pos):
-            if self.gone[i] > 0:
-                self.gone[i] += 1
-                if self.gone[i] > self.mg:
-                    self._rm(i)
+            self.gone[i] += 1
+            if self.gone[i] > self.mg:
+                self._rm(i)
         if not bboxes:
             return
         dets = [((b[0]+b[2])//2, (b[1]+b[3])//2) for b in bboxes]
@@ -120,8 +121,6 @@ class CentroidTracker:
             self.box[i]  = tuple(bboxes[c])
             self.gone[i] = 0
             ur.add(r); uc.add(c)
-        for r, i in enumerate(ids):
-            if r not in ur: self.gone[i] = max(self.gone[i], 1)
         for c, b in enumerate(bboxes):
             if c not in uc:
                 if not any(self._iou(self.box[i], b) > 0.45
@@ -164,19 +163,24 @@ class StateManager:
                 return True
         return False
 
-    def process_visible(self, lbl, oid, bbox, people, now):
+    def process_visible(self, lbl, oid, bbox, people, now, alerted_set=None, active_alerts=None):
         key = (lbl, oid)
         self.lpos[key] = bbox
-        self.occluded[key] = False
         self.vis_frames[key] = self.vis_frames.get(key, 0) + 1
 
-        if self.st.get(key) == ST_MISS:
+        if self.st.get(key) in (ST_MISS, ST_THEFT):
             self.st[key] = ST_NORMAL
             self.cdstart.pop(key, None)
             self.pid.pop(key, None)
-            self.cd_pbox.pop(key, None)
             self.cd_ppos.pop(key, None)
-            self.ev_frame.pop(key, None)
+            self.cd_pbox.pop(key, None)
+            self.occluded.pop(key, None)
+            if alerted_set is not None:
+                alerted_set.discard(key)
+            if active_alerts is not None:
+                for item in list(active_alerts):
+                    if item.get("category") == lbl and item.get("oid") == oid:
+                        active_alerts.remove(item)
 
         return ST_NORMAL
 
@@ -188,7 +192,7 @@ class StateManager:
 
         if prev == ST_NORMAL:
             
-            if self.vis_frames.get(key, 0) < 8:
+            if self.vis_frames.get(key, 0) < 3:
                 self.clear(lbl, oid)
                 return False, None
 
@@ -501,7 +505,7 @@ def _inf_thread():
                 key = (lbl, oid)
 
                 if oid in vis:
-                    st = smgr.process_visible(lbl, oid, vis[oid], active_p, now_t)
+                    st = smgr.process_visible(lbl, oid, vis[oid], active_p, now_t, alerted, new_alerts)
                 else:
                     
                     frames_gone = trk.gone.get(oid, 0)
