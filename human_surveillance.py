@@ -1,5 +1,4 @@
 import os
-# Force FFMPEG to use TCP transport and set connection timeouts globally on startup
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000|timeout;5000000"
 
 import cv2
@@ -13,12 +12,12 @@ import onnxruntime as ort
 # CONFIGURATION
 # ============================================================
 MODEL_PATH         = "yolo11s.onnx"
-CAMERA_URL         = "rtsp://admin:cctv%40321@192.168.1.218:554/cam/realmonitor?channel=1&subtype=1"
+CAMERA_URL         = "rtsp://admin:cctv%40321@192.168.1.215:554/cam/realmonitor?channel=1&subtype=1"
 CONF_THRESH_PERSON = 0.40
 PER_MAX_GONE       = 9
 MAX_DIST           = 300
 INPUT_SIZE         = 640
-HEADLESS           = True    # Set to True to run on Raspberry Pi without a monitor
+HEADLESS           = True    
 
 # ============================================================
 # Centroid Tracker
@@ -26,9 +25,9 @@ HEADLESS           = True    # Set to True to run on Raspberry Pi without a moni
 class CentroidTracker:
     def __init__(self, max_gone=60, max_dist=300):
         self.nxt = 1
-        self.pos  = {}   # id → (cx,cy)
-        self.box  = {}   # id → (x1,y1,x2,y2)
-        self.gone = {}   # id → frames absent
+        self.pos  = {}   
+        self.box  = {}   
+        self.gone = {}   
         self.mg   = max_gone
         self.md   = max_dist
 
@@ -51,7 +50,6 @@ class CentroidTracker:
         return ix*iy / max(u, 1e-6)
 
     def update(self, bboxes):
-        # Increment gone counter for all currently tracked items
         for i in list(self.pos):
             self.gone[i] += 1
             if self.gone[i] > self.mg:
@@ -71,7 +69,7 @@ class CentroidTracker:
             i = ids[r]
             self.pos[i]  = dets[c]
             self.box[i]  = tuple(bboxes[c])
-            self.gone[i] = 0  # Reset gone counter as it is matched in current frame
+            self.gone[i] = 0  
             ur.add(r); uc.add(c)
         for c, b in enumerate(bboxes):
             if c not in uc:
@@ -98,17 +96,16 @@ def detect_people(sess, input_name, frame):
     canvas, sc, pl, pt = _lb(frame)
     blob = canvas[:, :, ::-1].astype(np.float32) / 255.
     blob = blob.transpose(2, 0, 1)[np.newaxis]
-    raw  = sess.run(None, {input_name: blob})[0][0]   # shape (84, 8400)
+    raw  = sess.run(None, {input_name: blob})[0][0]  
 
-    person_scores = raw[4] # class 0 (person)
+    person_scores = raw[4] 
     mask   = person_scores >= CONF_THRESH_PERSON
     if not mask.any(): return []
     
-    # Argmax check to filter out boxes where another class has higher confidence
     valid_indices = []
     for idx in np.where(mask)[0]:
         class_scores = raw[4:84, idx]
-        if np.argmax(class_scores) == 0:  # 0 is index for Person
+        if np.argmax(class_scores) == 0:  
             valid_indices.append(idx)
             
     if not valid_indices: return []
@@ -126,10 +123,10 @@ def detect_people(sess, input_name, frame):
         np.clip(((cy-bh/2)-pt)/sc, 0, oh).astype(int),
         np.clip(((cx+bw/2)-pl)/sc, 0, ow).astype(int),
         np.clip(((cy+bh/2)-pt)/sc, 0, oh).astype(int)), conf_vals):
-        # Aspect Ratio Filter
+        
         if (d-b) > 0 and (c_-a)/(d-b) < 0.25: continue
         
-        # Wall Hook Exclusion Zone (applies specifically to 192.168.1.216)
+        
         if "192.168.1.216" in CAMERA_URL:
             box_cx = (a + c_) / 2
             box_cy = (b + d) / 2
@@ -201,7 +198,6 @@ def camera_thread():
         consecutive_failures = 0
         ret, frame = cap.retrieve()
         if ret and frame is not None:
-            # Scale down immediately to reduce overhead
             oh, ow = frame.shape[:2]
             if ow > 800:
                 scale = 800.0 / ow
@@ -232,7 +228,7 @@ def inference_thread():
     
     print(f"[AI] Loading ONNX model from {MODEL_PATH}...")
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 2  # Limits cores utilized by ONNX to keep Pi 5 cool
+    opts.intra_op_num_threads = 2 
     opts.inter_op_num_threads = 1
     sess = ort.InferenceSession(MODEL_PATH, opts, providers=["CPUExecutionProvider"])
     inp_name   = sess.get_inputs()[0].name
@@ -240,7 +236,6 @@ def inference_thread():
 
     count_history = deque(maxlen=5)
     
-    # Cap AI FPS to save power and limit thermal CPU throttling on Pi
     MAX_AI_FPS = 3.0
     MIN_INFERENCE_INTERVAL = 1.0 / MAX_AI_FPS
     last_inference_time = 0.0
@@ -272,7 +267,7 @@ def inference_thread():
         raw_count = len(visible_people)
         count_history.append(raw_count)
 
-        # Apply sliding window mode for stable counts
+        
         stable = max(set(count_history), key=count_history.count)
 
         with _results_lock:
@@ -362,7 +357,7 @@ def index():
     return render_template_string("""
     <html>
       <head>
-        <title>Pi Human Surveillance</title>
+        <title>Human Surveillance</title>
         <style>
           body { background: #111; color: #eee; font-family: sans-serif; text-align: center; margin: 0; padding: 20px; }
           img { max-width: 100%; border: 3px solid #333; border-radius: 10px; box-shadow: 0 0 20px rgba(0,0,0,0.5); }
