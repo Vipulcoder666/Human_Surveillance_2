@@ -8,7 +8,7 @@ Usage:
 import sys
 import os
 
-# Ensure imports resolve from this folder
+# Ensure imports resolve from this folders
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import cv2
