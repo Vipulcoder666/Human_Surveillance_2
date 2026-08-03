@@ -2,6 +2,9 @@ import cv2
 import sqlite3
 import pickle
 import os
+# Optimize OpenCV FFMPEG for lag-free, smooth RTSP camera streaming
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;2000000|timeout;2000000"
+
 import numpy as np
 from attendance import init_db
 
@@ -138,7 +141,7 @@ def main():
     choice = input("Enroll via [1] Camera  [2] Image Folder : ").strip()
 
     if choice == '1':
-        src      = input("Camera URL (ENTER=local webcam): ").strip()
+        src      = input("Camera URL (ENTER=local webcam): ").strip().strip('\'"')
         features = capture_from_webcam(camera_source=src if src else 0)
     elif choice == '2':
         folder = input("Folder path: ").strip()

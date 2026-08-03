@@ -11,6 +11,9 @@ import os
 # Ensure imports resolve from this folders
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# Optimize OpenCV FFMPEG for lag-free, smooth RTSP camera streaming
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;2000000|timeout;2000000"
+
 import cv2
 import time
 import threading
@@ -20,6 +23,7 @@ from attendance    import log_attendance
 DISPLAY_W, DISPLAY_H = 640, 360
 DETECT_W,  DETECT_H  = 320, 180
 RECOG_INTERVAL        = 0.2   # seconds between recognition passes (nearly instant)
+AUTO_CLOSE            = False # Set to True to auto-close camera window after logging attendance
 # ── Threaded camera reader — always keeps LATEST frame ──────────
 class CameraReader:
     def __init__(self, src):
@@ -58,7 +62,7 @@ def main():
     detector   = FaceDetector()
     recognizer = FaceRecognizer()
 
-    src = input("\nEnter Camera Source (ENTER=webcam, or IP URL): ").strip()
+    src = input("\nEnter Camera Source (ENTER=webcam, or IP URL): ").strip().strip('\'"')
     camera_source = int(src) if src.isdigit() else (src if src else 0)
 
     print(f"Opening camera: {camera_source}...")
@@ -182,7 +186,7 @@ def main():
             if info and info[1] != "Unknown":
                 color, label = (0, 220, 0), f"{info[1]}  {info[2]:.2f}"
             elif info:
-                color, label = (0, 0, 220), "Unknown"
+                color, label = (0, 0, 220), f"Unknown ({info[2]:.2f})"
             else:
                 color, label = (200, 200, 0), "Detecting..."
 
@@ -197,17 +201,18 @@ def main():
             cv2.putText(display, md["text"], (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, md["color"], 2)
 
         # Auto-close check (keeps display updating smoothly)
-        with lock:
-            quit_now = should_quit[0]
-        if quit_now and close_at is None:
-            close_at = current_time + 2.0
+        if AUTO_CLOSE:
+            with lock:
+                quit_now = should_quit[0]
+            if quit_now and close_at is None:
+                close_at = current_time + 2.0
 
-        if close_at is not None:
-            remaining = max(0.0, close_at - current_time)
-            cv2.putText(display, f"Attendance marked! Closing in {remaining:.1f}s...", 
-                        (10, DISPLAY_H - 26), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
-            if current_time >= close_at:
-                break
+            if close_at is not None:
+                remaining = max(0.0, close_at - current_time)
+                cv2.putText(display, f"Attendance marked! Closing in {remaining:.1f}s...", 
+                            (10, DISPLAY_H - 26), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 0), 1)
+                if current_time >= close_at:
+                    break
 
         cv2.putText(display, "Attendance System  |  'r'=Reload  'q'=Quit",
                     (10, DISPLAY_H - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (160, 160, 160), 1)

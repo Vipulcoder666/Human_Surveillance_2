@@ -6,8 +6,9 @@ import os
 
 _HERE         = os.path.dirname(os.path.abspath(__file__))
 DB_FILE       = os.path.join(_HERE, "attendance.db")
+YUNET_MODEL   = os.path.join(_HERE, "yunet.onnx")
 SFACE_MODEL   = os.path.join(_HERE, "sface.onnx")
-COSINE_THRESH = 0.363   # OpenCV recommended threshold
+COSINE_THRESH = 0.42    # Increased to 0.42 to prevent false positives in crowded rooms (default 0.363)
 
 
 class FaceRecognizer:
@@ -19,14 +20,18 @@ class FaceRecognizer:
     def __init__(self):
         if not os.path.exists(SFACE_MODEL):
             raise FileNotFoundError(f"SFace model not found: {SFACE_MODEL}")
+        if not os.path.exists(YUNET_MODEL):
+            raise FileNotFoundError(f"YuNet model not found: {YUNET_MODEL}")
         self.sf          = cv2.FaceRecognizerSF_create(SFACE_MODEL, "")
+        self.detector    = cv2.FaceDetectorYN_create(YUNET_MODEL, "", (112, 112),
+                                                     score_threshold=0.5, nms_threshold=0.3)
         self.known_feats = []
         self.known_ids   = []
         self.known_names = []
         self.load_known_faces()
 
     def _get_feature(self, bgr_img, box=None):
-        """Crop face region and extract 128-d SFace feature."""
+        """Crop face region, align it using landmarks, and extract 128-d SFace feature."""
         if box is not None:
             x1, y1, x2, y2 = box
             h, w = bgr_img.shape[:2]
@@ -36,11 +41,20 @@ class FaceRecognizer:
         else:
             crop = bgr_img
 
-        if crop.size == 0 or crop.shape[0] < 10 or crop.shape[1] < 10:
+        if crop.size == 0 or crop.shape[0] < 15 or crop.shape[1] < 15:
             return None
 
-        face_input = cv2.resize(crop, (112, 112))
-        return self.sf.feature(face_input)
+        # SFace needs aligned face. Run YuNet on the crop to find landmarks for alignment.
+        ch, cw = crop.shape[:2]
+        self.detector.setInputSize((cw, ch))
+        _, dets = self.detector.detect(crop)
+        if dets is None or len(dets) == 0:
+            return None
+
+        # Align face crop using landmarks
+        best_face = dets[np.argmax(dets[:, -1])]
+        aligned   = self.sf.alignCrop(crop, best_face)
+        return self.sf.feature(aligned)
 
     def load_known_faces(self):
         """Loads stored face features from DB and builds gallery."""
