@@ -22,8 +22,8 @@ from face_recognize import FaceRecognizer
 from attendance    import log_attendance
 DISPLAY_W, DISPLAY_H = 640, 360
 DETECT_W,  DETECT_H  = 320, 180
-RECOG_INTERVAL        = 0.2   # seconds between recognition passes (nearly instant)
-AUTO_CLOSE            = False # Set to True to auto-close camera window after logging attendance
+RECOG_INTERVAL        = 0.2   
+AUTO_CLOSE            = False 
 # ── Threaded camera reader — always keeps LATEST frame ──────────
 class CameraReader:
     def __init__(self, src):

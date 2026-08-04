@@ -144,10 +144,15 @@ def main():
         src      = input("Camera URL (ENTER=local webcam): ").strip().strip('\'"')
         features = capture_from_webcam(camera_source=src if src else 0)
     elif choice == '2':
-        folder = input("Folder path: ").strip()
+        folder = input("Folder path: ").strip().strip('\'"')
         if not os.path.exists(folder):
-            print("Error: Folder not found.")
-            return
+            # Try to resolve relative to attendance_system folder as fallback
+            fallback = os.path.join(os.path.dirname(os.path.abspath(__file__)), folder)
+            if os.path.exists(fallback):
+                folder = fallback
+            else:
+                print("Error: Folder not found.")
+                return
         features = process_images_from_dir(folder)
     else:
         print("Invalid choice.")
