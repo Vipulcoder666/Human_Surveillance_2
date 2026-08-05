@@ -2,12 +2,11 @@ import sqlite3
 import os
 from datetime import datetime, timedelta
 
-# DB stored alongside this file — works from any working directory
 DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "attendance.db")
 
 
 def init_db():
-    """Initializes the database schema if tables do not exist."""
+   
     conn   = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     cursor.execute("""

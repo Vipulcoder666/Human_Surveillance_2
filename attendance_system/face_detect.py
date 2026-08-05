@@ -7,10 +7,6 @@ CONF_THRESHOLD = 0.6
 
 
 class FaceDetector:
-    """
-    Fast face detector using OpenCV 5 FaceDetectorYN (YuNet).
-    CPU-friendly. Compatible with Raspberry Pi.
-    """
 
     def __init__(self):
         if not os.path.exists(YUNET_MODEL):
@@ -23,9 +19,7 @@ class FaceDetector:
         )
 
     def detect_faces(self, bgr_frame):
-        """
-        Returns list of bounding boxes: [(x1, y1, x2, y2), ...]
-        """
+       
         h, w = bgr_frame.shape[:2]
         self.detector.setInputSize((w, h))
         _, detections = self.detector.detect(bgr_frame)

@@ -1,17 +1,9 @@
-"""
-run.py — Attendance System Entry Point
-=======================================
-Usage:
-    cd attendance_system
-    python run.py
-"""
 import sys
 import os
 
-# Ensure imports resolve from this folders
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-# Optimize OpenCV FFMPEG for lag-free, smooth RTSP camera streaming
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;2000000|timeout;2000000"
 
 import cv2
@@ -30,7 +22,7 @@ class CameraReader:
         self.cap     = cv2.VideoCapture(src)
         self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         self.frame   = None
-        self.lock    = threading.Lock()
+        self.lock    = threading.Lock() 
         self.running = True
         threading.Thread(target=self._reader, daemon=True).start()
 
@@ -39,7 +31,7 @@ class CameraReader:
             try:
                 ret, frame = self.cap.read()
                 if ret:
-                    # Downsize immediately to 640x360 to save CPU and bandwidth
+                    
                     small_frame = cv2.resize(frame, (640, 360))
                     with self.lock:
                         self.frame = small_frame
@@ -62,8 +54,9 @@ def main():
     detector   = FaceDetector()
     recognizer = FaceRecognizer()
 
-    src = input("\nEnter Camera Source (ENTER=webcam, or IP URL): ").strip().strip('\'"')
-    camera_source = int(src) if src.isdigit() else (src if src else 0)
+    src = input("\nEnter Camera Source (ENTER=CCTV Camera, or IP URL): ").strip().strip('\'"')
+    default_url = "rtsp://admin:Smarden%4012@192.168.1.43:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif"
+    camera_source = int(src) if src.isdigit() else (src if src else default_url)
 
     print(f"Opening camera: {camera_source}...")
     cam = CameraReader(camera_source)
@@ -90,7 +83,6 @@ def main():
     should_quit   = [False]
     last_recog_t  = [0.0]
 
-    # ── Worker thread: detection + recognition ────────────────────
     def worker():
         while True:
             with lock:
@@ -127,10 +119,10 @@ def main():
                                 last_logged[emp_id] = now
                                 msg = f"Logged: {name} (ID: {emp_id})"
                                 print("\n" + "="*40)
-                                print(f"  ✅ ATTENDANCE MARKED")
-                                print(f"  👤 Name  : {name}")
-                                print(f"  🆔 ID    : {emp_id}")
-                                print(f"  🕐 Time  : {time.strftime('%H:%M:%S')}")
+                                print(f"  ▫️ ATTENDANCE MARKED")
+                                print(f"  ▫️ Name  : {name}")
+                                print(f"  ▫️ ID    : {emp_id}")
+                                print(f"  ▫️ Time  : {time.strftime('%H:%M:%S')}")
                                 print("="*40 + "\n")
                                 with lock:
                                     status_msgs.append({
@@ -167,7 +159,6 @@ def main():
             with lock:
                 latest_proc[0] = frame.copy()
 
-        # ── Render display ────────────────────────────────────────
         display = frame
         sx_d    = 1.0
         sy_d    = 1.0
@@ -184,9 +175,13 @@ def main():
             dx2, dy2 = int(x2*sx_d), int(y2*sy_d)
             info = recog_snap.get(box)
             if info and info[1] != "Unknown":
-                color, label = (0, 220, 0), f"{info[1]}  {info[2]:.2f}"
+                score_val = info[2]
+                score_str = f"  {score_val:.2f}" if score_val is not None else ""
+                color, label = (0, 220, 0), f"{info[1]}{score_str}"
             elif info:
-                color, label = (0, 0, 220), f"Unknown ({info[2]:.2f})"
+                score_val = info[2]
+                score_str = f" ({score_val:.2f})" if score_val is not None else ""
+                color, label = (0, 0, 220), f"Unknown{score_str}"
             else:
                 color, label = (200, 200, 0), "Detecting..."
 
@@ -200,7 +195,6 @@ def main():
             cv2.putText(display, md["text"], (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0,0,0), 3)
             cv2.putText(display, md["text"], (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, md["color"], 2)
 
-        # Auto-close check (keeps display updating smoothly)
         if AUTO_CLOSE:
             with lock:
                 quit_now = should_quit[0]

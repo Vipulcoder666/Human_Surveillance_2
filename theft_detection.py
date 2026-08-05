@@ -26,7 +26,7 @@ if not os.path.exists(MODEL_PATH):
 import onnxruntime as ort
 
 # ── Configuration ─────────────────────────────────────────────────────────────
-CAMERA_URL       = "rtsp://admin:Smarden%4012@192.168.1.120:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif"
+CAMERA_URL       = "rtsp://admin:Smarden%4012@192.168.1.43:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif"
 CONF_THRESH_PERSON = 0.25
 CONF_THRESH_CLASS  = {
     63: 0.38,  # Laptop 

@@ -12,10 +12,6 @@ COSINE_THRESH = 0.42    # Increased to 0.42 to prevent false positives in crowde
 
 
 class FaceRecognizer:
-    """
-    Face recognizer using OpenCV 5 FaceRecognizerSF (SFace).
-    No dlib. Pure OpenCV. Works on Raspberry Pi.
-    """
 
     def __init__(self):
         if not os.path.exists(SFACE_MODEL):
@@ -31,7 +27,7 @@ class FaceRecognizer:
         self.load_known_faces()
 
     def _get_feature(self, bgr_img, box=None):
-        """Crop face region, align it using landmarks, and extract 128-d SFace feature."""
+        
         if box is not None:
             x1, y1, x2, y2 = box
             h, w = bgr_img.shape[:2]
