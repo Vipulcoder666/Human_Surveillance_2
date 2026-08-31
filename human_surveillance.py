@@ -30,6 +30,7 @@ class CentroidTracker:
         self.gone = {}   
         self.mg   = max_gone
         self.md   = max_dist
+        
 
     def _add(self, b):
         cx = (b[0]+b[2])//2; cy = (b[1]+b[3])//2

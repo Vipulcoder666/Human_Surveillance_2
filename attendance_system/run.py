@@ -25,6 +25,7 @@ class CameraReader:
         self.lock    = threading.Lock() 
         self.running = True
         threading.Thread(target=self._reader, daemon=True).start()
+        
 
     def _reader(self):
         while self.running:
@@ -168,6 +169,7 @@ def main():
             recog_snap = dict(recog_results)
             msgs_snap  = [m for m in status_msgs if m["expiry"] > current_time]
             status_msgs[:] = msgs_snap
+             
 
         for box in boxes_snap:
             x1, y1, x2, y2 = box
@@ -188,6 +190,7 @@ def main():
             cv2.rectangle(display, (dx1, dy1), (dx2, dy2), color, 2)
             cv2.rectangle(display, (dx1, dy1-22), (dx2, dy1), color, -1)
             cv2.putText(display, label, (dx1+4, dy1-6),
+
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
 
         for i, md in enumerate(msgs_snap):

@@ -49,7 +49,7 @@ def save_employee(emp_id, name, features):
         conn.close()
 
 
-def capture_from_webcam(camera_source=0, num_images=20):
+def capture_from_webcam(camera_source=0, num_images=5):
     if isinstance(camera_source, str) and camera_source.isdigit():
         camera_source = int(camera_source)
 
@@ -61,7 +61,7 @@ def capture_from_webcam(camera_source=0, num_images=20):
         return []
 
     print("\nLook directly at the camera.")
-    print("Press SPACE to capture | ENTER to finish (min 5) | Q to quit\n")
+    print("Press SPACE to capture | Q to quit\n")
 
     features  = []
     count     = 0
@@ -86,13 +86,8 @@ def capture_from_webcam(camera_source=0, num_images=20):
                 x1, y1, bw, bh = int(det[0]), int(det[1]), int(det[2]), int(det[3])
                 cv2.rectangle(preview, (x1, y1), (x1+bw, y1+bh), (0, 255, 0), 2)
 
-        # Dynamic overlay text showing status
-        if count < 5:
-            status_text = f"Mandatory: {count}/5 | SPACE to capture"
-        else:
-            status_text = f"Optional: {count}/{num_images} | ENTER to save | SPACE to capture"
-
-        cv2.putText(preview, status_text, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+        cv2.putText(preview, f"Captured: {count}/{num_images}  |  SPACE=capture  Q=quit",
+                    (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
         cv2.imshow("Enrollment", preview)
 
         key = cv2.waitKey(1) & 0xFF
@@ -103,13 +98,7 @@ def capture_from_webcam(camera_source=0, num_images=20):
             else:
                 features.append(feat)
                 count += 1
-                print(f"  ✓ Captured sample {count}/{num_images}")
-        elif key == 13:  # ENTER key
-            if count >= 5:
-                print(f"Finishing capture with {count} samples...")
-                break
-            else:
-                print(f"  ⚠ Capture at least 5 mandatory photos first (Current: {count}/5)")
+                print(f"  ✓ Sample {count}/{num_images}")
         elif key == ord('q'):
             print("Cancelled.")
             break
@@ -149,9 +138,8 @@ def main():
     choice = input("Enroll via [1] Camera  [2] Image Folder : ").strip()
 
     if choice == '1':
-        src      = input("Camera URL (ENTER=CCTV Camera, or IP URL): ").strip().strip('\'"')
-        default_url = "rtsp://admin:Smarden%4012@192.168.1.43:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif"
-        features = capture_from_webcam(camera_source=src if src else default_url)
+        src      = input("Camera URL (ENTER=local webcam): ").strip().strip('\'"')
+        features = capture_from_webcam(camera_source=src if src else 0)
     elif choice == '2':
         folder = input("Folder path: ").strip().strip('\'"')
         if not os.path.exists(folder):
@@ -167,8 +155,8 @@ def main():
         print("Invalid choice.")
         return
 
-    if len(features) < 5:
-        print("Error: Need at least 5 valid captures. Try again.")
+    if len(features) < 3:
+        print("Error: Need at least 3 valid captures. Try again.")
         return
 
     save_employee(emp_id, name, features)
