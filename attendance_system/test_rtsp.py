@@ -5,7 +5,7 @@ import os
 # Optimize FFMPEG for RTSP
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;2000000|timeout;2000000"
 
-discovered_ips = ["192.168.1.43", "192.168.1.103", "192.168.1.57", "192.168.1.120"]
+discovered_ips = ["192.168.1.218", "192.168.1.43", "192.168.1.103", "192.168.1.57", "192.168.1.120"]
 credentials = [
     ("admin", "Smarden@12"),
     ("admin", "Smarden%4012"),

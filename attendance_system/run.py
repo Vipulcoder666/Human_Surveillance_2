@@ -56,7 +56,7 @@ def main():
     recognizer = FaceRecognizer()
 
     src = input("\nEnter Camera Source (ENTER=CCTV Camera, or IP URL): ").strip().strip('\'"')
-    default_url = "rtsp://admin:Smarden%4012@192.168.1.43:554/video/live?channel=1&subtype=1&unicast=true&proto=Onvif"
+    default_url = "rtsp://admin:cctv%40321@192.168.1.218:554/cam/realmonitor?channel=1&subtype=1&unicast=true&proto=Onvif"
     camera_source = int(src) if src.isdigit() else (src if src else default_url)
 
     print(f"Opening camera: {camera_source}...")
