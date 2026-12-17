@@ -18,7 +18,8 @@ MODEL_PATH         = "yolo11s.onnx"
 
 # Use 0 for local USB webcam, or use your RTSP IP camera URL:
 # CAMERA_URL       = 0
-CAMERA_URL         = "rtsp://admin:cctv%40321@192.168.1.218:554/cam/realmonitor?channel=1&subtype=0&unicast=true&proto=Onvif"
+# CAMERA_URL         = "rtsp://admin:cctv%40321@192.168.1.218:554/cam/realmonitor?channel=1&subtype=0&unicast=true&proto=Onvif"
+CAMERA_URL         = "rtsp://admin:0803@192.168.0.138:554/ch01_sub.264?dev=1"
 
 CONF_THRESH_PERSON = 0.40
 PER_MAX_GONE       = 9
@@ -243,6 +244,7 @@ _frame_id = 0
 _processed_frame_id = 0
 _camera_fps = 0.0
 _inference_fps = 0.0
+_inference_ms  = 0.0
 
 # ============================================================
 # Thread 1 — Camera Capture
@@ -311,7 +313,7 @@ def camera_thread():
 # Thread 2 — AI Inference
 # ============================================================
 def inference_thread():
-    global _latest_boxes, _latest_count, _processed_frame_id, _inference_fps, _running, _current_api_state, _last_api_call_time
+    global _latest_boxes, _latest_count, _processed_frame_id, _inference_fps, _inference_ms, _running, _current_api_state, _last_api_call_time
     
     print(f"[AI] Loading ONNX model from {MODEL_PATH}...")
     opts = ort.SessionOptions()
@@ -347,7 +349,9 @@ def inference_thread():
             continue
 
         last_inference_time = time.time()
+        t_inf_start = time.perf_counter()
         bboxes = detect_people(sess, inp_name, frame)
+        inf_ms = (time.perf_counter() - t_inf_start) * 1000.0
         tracker.update(bboxes)
 
         visible_people = tracker.visible()
@@ -360,6 +364,7 @@ def inference_thread():
             _latest_boxes = visible_people
             _latest_count = stable
             _processed_frame_id = curr_frame_id
+            _inference_ms = inf_ms
 
         # Smarden API Trigger logic (count >= 5 sends 'on', count < 5 sends 'off') with 15s cooldown
         desired_action = "on" if stable >= 5 else "off"
@@ -416,6 +421,7 @@ if __name__ == "__main__":
             boxes = list(_latest_boxes.values())
             count = _latest_count
             inf_fps = _inference_fps
+            inf_ms = _inference_ms
 
         display = frame.copy()
 
@@ -426,7 +432,7 @@ if __name__ == "__main__":
         # Draw status text overlay
         cv2.putText(display, f"Persons Detected: {count}", (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 0), 4)
         cv2.putText(display, f"Persons Detected: {count}", (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-        cv2.putText(display, f"Cam FPS: {cam_fps:.1f} | AI FPS: {inf_fps:.1f}", (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+        cv2.putText(display, f"Cam FPS: {cam_fps:.1f} | AI FPS: {inf_fps:.1f} | Inf: {inf_ms:.0f}ms", (20, 75), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
 
         # Show desktop window directly
         cv2.imshow("Human Surveillance - Local Feed", display)
@@ -434,7 +440,7 @@ if __name__ == "__main__":
         # Real-time Terminal Print
         now = time.time()
         if now - last_print_time >= 0.5:
-            print(f"\r[Surveillance] Persons Count: {count} | Cam FPS: {cam_fps:.1f} | AI FPS: {inf_fps:.1f}", end="", flush=True)
+            print(f"\r[Surveillance] Persons Count: {count} | Cam FPS: {cam_fps:.1f} | AI FPS: {inf_fps:.1f} | Inf: {inf_ms:.0f}ms", end="", flush=True)
             last_print_time = now
 
         key = cv2.waitKey(1) & 0xFF
